@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Serverless P2P Chat (Auto Join · Firestore Signaling)</title>
+  <style>
+    body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Noto Sans KR, sans-serif; background: #0b1020; color: #e8ecf2; }
+    .wrap { max-width: 900px; margin: 0 auto; padding: 20px; }
+    h1 { font-size: 20px; margin-bottom: 12px; }
+    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    .card { background: #121a31; border: 1px solid #22304f; border-radius: 14px; padding: 14px; }
+    input, button { background:#0f1730; color:#e8ecf2; border:1px solid #2a3b62; border-radius:10px; padding:10px 12px; font-size:14px }
+    button.primary { background:#14335d; border-color:#2a65a3 }
+    .log { height: 340px; overflow:auto; background:#0f1730; border:1px solid #24365e; border-radius:12px; padding:12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:13px }
+    .pill { background:#0f223b; border:1px solid #2a3b62; padding:4px 8px; border-radius:999px; font-size:12px }
+    .muted{ color:#92a1b1 }
+    .grid{ display:grid; grid-template-columns:2fr 1fr; gap:14px }
+  </style>
+  <!-- Firebase (compat for concise code) -->
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+</head>
+<body>
+  <div class="wrap">
+    <h1>서버 없이 P2P 채팅 <span class="pill">자동 입장 · WebRTC + Firestore 시그널링</span></h1>
+
+    <div class="card" style="margin-bottom:12px">
+      <div class="row">
+        <input id="nickname" placeholder="닉네임(선택)" />
+        <button id="regenLink">새 방 링크</button>
+        <span class="pill" id="roomInfo"></span>
+        <span class="pill" id="selfId"></span>
+        <span class="muted">연결된 피어: <span id="peerCount">0</span></span>
+      </div>
+      <div class="muted" id="hint" style="margin-top:6px">이 URL만 공유하면 상대는 별도 복붙 없이 자동 입장합니다.</div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="log" id="chat"></div>
+        <div class="row" style="margin-top:8px">
+          <input id="msg" placeholder="메시지 입력" style="flex:1" />
+          <button class="primary" id="send" disabled>보내기</button>
+        </div>
+      </div>
+      <div class="card">
+        <strong>연결 상태</strong>
+        <div id="peers" style="margin-top:8px"></div>
+        <p class="muted" style="margin-top:8px">실제 데이터는 브라우저↔브라우저 P2P로 전송됩니다. Firestore는 시그널 교환(Offer/Answer/ICE)에만 사용합니다. STUN 사용으로 서로 다른 네트워크에서도 대부분 연결됩니다.</p>
+      </div>
+    </div>
+  </div>
+
+<script>
+// ================= Firebase 설정 (사용자 제공 값 반영) =================
+const firebaseConfig = {
+  apiKey: "AIzaSyD4Vwvinbz9-c3i56aKAWmGWejBxoUnU9w",
+  authDomain: "rtc-test-de853.firebaseapp.com",
+  projectId: "rtc-test-de853",
+  storageBucket: "rtc-test-de853.firebasestorage.app",
+  messagingSenderId: "546890516434",
+  appId: "1:546890516434:web:773966c4b41c5703032a0b"
+};
+firebase.initializeApp(firebaseConfig);
+const db = firebase.firestore();
+
+/* ==== 데이터 모델 (단순화) ====
+rooms/{roomId}
+  peers/{peerId} => { nick, joinedAt }
+  mail/{toPeerId}/offers/{fromPeerId} => { sdp, createdAt }
+  mail/{toPeerId}/answers/{fromPeerId} => { sdp, createdAt }
+  mail/{toPeerId}/candidates/{rand} => { from, candidate, createdAt }
+*/
+
+// ================= 유틸/상태 =================
+const $ = s => document.querySelector(s);
+const rid = () => Math.random().toString(36).slice(2, 10);
+const chat = $('#chat');
+function log(msg, kind='sys'){
+  const div = document.createElement('div');
+  if(kind==='sys') div.className='muted';
+  div.textContent = msg; chat.appendChild(div); chat.scrollTop = chat.scrollHeight;
+}
+
+let roomId = location.hash.replace('#','');
+if(!roomId){ roomId = rid(); history.replaceState(null, '', '#'+roomId); }
+$('#roomInfo').textContent = 'room: '+roomId;
+
+const myId = rid();
+$('#selfId').textContent = 'me: '+myId;
+
+const roomRef = db.collection('rooms').doc(roomId);
+const peersRef = roomRef.collection('peers');
+const mailRef  = roomRef.collection('mail');
+
+// ================= WebRTC =================
+const rtcConfig = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+const conns = new Map(); // otherPeerId -> { pc, dc }
+const sendBtn = document.getElementById('send');
+
+function renderPeers(){
+  $('#peerCount').textContent = conns.size;
+  const box = $('#peers'); box.innerHTML='';
+  for(const [id, {pc, dc}] of conns){
+    const st = pc.iceConnectionState;
+    const li = document.createElement('div');
+    li.className='row';
+    li.innerHTML = `<span class="pill">${id}</span><span class="muted">${st}${dc? ' / '+dc.readyState : ''}</span>`;
+    box.appendChild(li);
+  }
+  // 버튼 활성화: 하나라도 open이면 허용
+  const anyOpen = [...conns.values()].some(x => x.dc && x.dc.readyState === 'open');
+  sendBtn.disabled = !anyOpen;
+}
+
+function onMsg(o){
+  if(o.type==='chat') log(`${o.nick?o.nick+': ':''}${o.text}`, 'msg');
+  if(o.type==='join') log(`${o.nick||'익명'}님이 입장했습니다.`);
+  if(o.type==='leave') log(`${o.nick||'익명'}님이 퇴장했습니다.`);
+}
+
+function wireDC(dc, peerId){
+  dc.addEventListener('open', ()=>{ console.log('[DC open]', peerId); renderPeers(); });
+  dc.addEventListener('message', e=>{ try{ onMsg(JSON.parse(e.data)); }catch(_){} });
+  dc.addEventListener('close', ()=>{ console.log('[DC close]', peerId); renderPeers(); });
+}
+
+function broadcast(obj){
+  const data = JSON.stringify(obj);
+  let delivered = 0;
+  for(const [, {dc}] of conns){
+    if(dc && dc.readyState==='open'){
+      try{ dc.send(data); delivered++; }catch(_){/* ignore */}
+    }
+  }
+  if(delivered===0){ console.warn('No open datachannels. Message not delivered.'); }
+}
+
+async function createConnAsCaller(otherId){
+  if(conns.has(otherId)) return; // connecting/connected
+  const pc = new RTCPeerConnection(rtcConfig);
+  const dc = pc.createDataChannel('chat');
+  conns.set(otherId, { pc, dc });
+  wireDC(dc, otherId);
+
+  pc.onicecandidate = async ev => {
+    if(ev.candidate){
+      await mailRef.doc(otherId).collection('candidates').add({
+        from: myId, candidate: ev.candidate.toJSON(), createdAt: firebase.firestore.FieldValue.serverTimestamp()
+      });
+    }
+  };
+  pc.oniceconnectionstatechange = ()=>{
+    const st = pc.iceConnectionState; console.log('[ICE caller]', otherId, st); renderPeers();
+    if(['disconnected','failed','closed'].includes(st)){
+      conns.delete(otherId); renderPeers();
+      broadcast({ type:'leave', nick: $('#nickname').value || '' });
+    }
+  };
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await mailRef.doc(otherId).collection('offers').doc(myId).set({ sdp: offer, createdAt: firebase.firestore.FieldValue.serverTimestamp() });
+  renderPeers();
+}
+
+async function acceptOffer(fromId, sdp){
+  const pc = new RTCPeerConnection(rtcConfig);
+  conns.set(fromId, { pc, dc: null });
+
+  pc.ondatachannel = ev => { conns.get(fromId).dc = ev.channel; wireDC(ev.channel, fromId); renderPeers(); };
+  pc.onicecandidate = async ev => {
+    if(ev.candidate){
+      await mailRef.doc(fromId).collection('candidates').add({
+        from: myId, candidate: ev.candidate.toJSON(), createdAt: firebase.firestore.FieldValue.serverTimestamp()
+      });
+    }
+  };
+  pc.oniceconnectionstatechange = ()=>{
+    const st = pc.iceConnectionState; console.log('[ICE callee]', fromId, st); renderPeers();
+    if(['disconnected','failed','closed'].includes(st)){
+      conns.delete(fromId); renderPeers();
+      broadcast({ type:'leave', nick: $('#nickname').value || '' });
+    }
+  };
+
+  await pc.setRemoteDescription(sdp);
+  const answer = await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+  await mailRef.doc(fromId).collection('answers').doc(myId).set({ sdp: answer, createdAt: firebase.firestore.FieldValue.serverTimestamp() });
+  renderPeers();
+}
+
+async function applyAnswer(fromId, sdp){
+  const entry = conns.get(fromId); if(!entry) return;
+  await entry.pc.setRemoteDescription(sdp); renderPeers();
+}
+
+async function addCandidate(fromId, cand){
+  const entry = conns.get(fromId); if(!entry) return;
+  try{ await entry.pc.addIceCandidate(cand); }catch(_){ /* ignore */ }
+}
+
+// ================= Firestore Mail Listeners =================
+function startMail(){
+  // offers to me
+  mailRef.doc(myId).collection('offers').onSnapshot(snap => {
+    snap.docChanges().forEach(async ch => {
+      if(ch.type==='added'){
+        const fromId = ch.doc.id; const { sdp } = ch.doc.data();
+        await acceptOffer(fromId, sdp);
+      }
+    });
+  });
+  // answers to me
+  mailRef.doc(myId).collection('answers').onSnapshot(snap => {
+    snap.docChanges().forEach(async ch => {
+      if(ch.type==='added'){
+        const fromId = ch.doc.id; const { sdp } = ch.doc.data();
+        await applyAnswer(fromId, sdp);
+      }
+    });
+  });
+  // candidates to me
+  mailRef.doc(myId).collection('candidates').onSnapshot(snap => {
+    snap.docChanges().forEach(async ch => {
+      if(ch.type==='added'){
+        const { from, candidate } = ch.doc.data();
+        await addCandidate(from, new RTCIceCandidate(candidate));
+      }
+    });
+  });
+}
+
+// ================= Presence & Auto Dial =================
+async function join(){
+  await peersRef.doc(myId).set({ nick: $('#nickname').value || '', joinedAt: firebase.firestore.FieldValue.serverTimestamp() });
+  log('방에 입장했습니다. 링크 공유: '+location.href);
+  const existing = await peersRef.get();
+  existing.forEach(doc => { const otherId = doc.id; if(otherId!==myId) createConnAsCaller(otherId); });
+  // 새 피어 감지 시 자동 발신
+  peersRef.onSnapshot(snap => {
+    snap.docChanges().forEach(ch => {
+      if(ch.type==='added'){
+        const otherId = ch.doc.id; if(otherId!==myId) createConnAsCaller(otherId);
+      }
+      if(ch.type==='removed'){
+        const otherId = ch.doc.id; conns.delete(otherId); renderPeers();
+      }
+    });
+  });
+}
+
+// ================= UI =================
+$('#send').addEventListener('click', ()=>{
+  const t = $('#msg').value.trim(); if(!t) return;
+  const nick = $('#nickname').value || '';
+  log((nick?nick+': ':'')+t, 'msg');
+  broadcast({ type:'chat', text:t, nick });
+  $('#msg').value='';
+});
+$('#msg').addEventListener('keydown', e=>{ if(e.key==='Enter'){ e.preventDefault(); $('#send').click(); }});
+$('#regenLink').addEventListener('click', ()=>{
+  const newRoom = rid(); location.href = location.origin + location.pathname + '#'+newRoom; location.reload();
+});
+
+window.addEventListener('beforeunload', async ()=>{
+  try { await peersRef.doc(myId).delete(); } catch(_) {}
+  try { broadcast({ type:'leave', nick: $('#nickname').value || '' }); } catch(_) {}
+});
+
+// ================= Start =================
+startMail();
+join();
+log('별도 초대장 없이 같은 URL로 입장하면 자동으로 연결되고, DataChannel이 열려야만 전송 버튼이 활성화됩니다.');
+</script>
+</body>
+</html>
